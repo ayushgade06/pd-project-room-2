@@ -14,7 +14,8 @@ import { saveAgentConnection } from "../client/agent-connection.mjs";
 import { openMcpTestClient } from "../scripts/mcp-test-client.mjs";
 import { setTier } from "../server/autonomy-tiers.mjs";
 
-const expiresAt = "2027-01-01T00:00:00.000Z";
+// Keep the claim a day ahead of whenever the suite runs.
+const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 const scopeA = { repository: "test/repo", ref: "main", paths: ["src/a.js"], expiresAt };
 const scopeB = { repository: "test/repo", ref: "main", paths: ["src/b.js"], expiresAt };
 
