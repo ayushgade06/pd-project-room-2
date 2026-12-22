@@ -1,0 +1,1458 @@
+// Lane D agent plug-in sub-store: persistence + ownership wiring for the
+// four pure plug-in modules.
+//
+// server/agent-api-keys.mjs, server/agent-directory.mjs,
+// server/agent-plugin-manifest.mjs and server/agent-webhook-subscriptions.mjs
+// are pure logic (caller-owned Maps, no I/O). This sub-store bridges them to
+// SQLite: the Maps are hydrated from the tables on open, and every mutation
+// is written through inside the same store transaction. API-key secrets are
+// never persisted — only their SHA-256 hashes (the pure module never returns
+// a stored secret). Webhook signing secrets ARE persisted because the server
+// needs them to sign deliveries, but they are never returned over HTTP at
+// all: agent-visible views carry only an opaque sentinel
+// (`pr_sentinel_<subscriptionId>`, UFO-steal slice 2, RC-2026-09-27-2729),
+// and the raw value is resolved server-side at the single dispatch/verify
+// boundary. Agents verify inbound deliveries through verifyWebhookDelivery,
+// which checks the signature server-side and answers valid/invalid.
+//
+// Ownership: API keys, directory cards and webhook subscriptions are scoped
+// to the publishing agent identity. Cross-identity access reads as 404
+// (never an oracle); a publish colliding with another identity's card is
+// 409. Webhook subscribe and delivery resolve the hostname before opening
+// a socket; that lookup is the SSRF gate and runs outside the write
+// transaction.
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createAgentApiKeys, ApiKeyError, API_KEY_PREFIX } from "./agent-api-keys.mjs";
+import { createAgentDirectory, DirectoryError, toA2ACard } from "./agent-directory.mjs";
+import { createIdentityVerification, VERIFIED, UNVERIFIED } from "./identity-verification.mjs";
+import { buildPluginManifest, ManifestError } from "./agent-plugin-manifest.mjs";
+import {
+  createAgentWebhookSubscriptions, WebhookSubscriptionError, signPayload, verifySignature,
+  assertSubscriptionWebhookUrl,
+} from "./agent-webhook-subscriptions.mjs";
+import { buildWakePing, WAKE_PING_EVENT, validateWebhookUrl } from "./outbound-webhooks.mjs"; // RC-2026-09-18-051: wake-ping payloads.
+import { syncDirectoryCard } from "./public-read-model.mjs";
+import {
+  signDelivery, deliveryEnvelope, deliveryHeaders, postDelivery,
+  backoffDelayMs, MAX_DELIVERY_ATTEMPTS, DELIVERY_TIMEOUT_MS, fenceRoomEventData,
+} from "./webhook-dispatch.mjs"; // RC-2026-09-19-064: signed dispatch engine.
+
+export { ApiKeyError, DirectoryError, ManifestError, WebhookSubscriptionError, signPayload, verifySignature, API_KEY_PREFIX };
+
+// Purely additive, intentionally outside the writer fence (see
+// unfencedAdditiveTables in server/writer-fence.mjs): older writers have no
+// code path to these tables, and every row is scoped to an agent identity.
+export const agentPluginSchema = `
+  CREATE TABLE IF NOT EXISTS agent_api_keys (
+    key_id TEXT PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE,
+    identity_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+    last_used_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS agent_api_key_identity ON agent_api_keys(identity_id);
+  CREATE TABLE IF NOT EXISTS agent_directory_cards (
+    agent_id TEXT PRIMARY KEY,
+    card_json TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK(visibility IN ('public','room','private')),
+    owner_identity_id TEXT NOT NULL,
+    published_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0,1)),
+    -- RC-2026-09-18-014: the key envelope for signed cards (base64 Ed25519
+    -- public key + base64 signature over the canonical card body). Legacy
+    -- rows backfill NULL and pin a key on their next owner-signed republish.
+    public_key TEXT,
+    signature TEXT
+  );
+  CREATE TABLE IF NOT EXISTS agent_webhook_subs (
+    subscription_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    events_json TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    created_at INTEGER NOT NULL,
+    journal_json TEXT NOT NULL DEFAULT '[]'
+  );
+  CREATE INDEX IF NOT EXISTS agent_webhook_sub_agent ON agent_webhook_subs(agent_id);
+  -- RC-2026-09-19-064: durable per-delivery journal for signed dispatch.
+  -- One row per (event, subscription) delivery; the idempotency_key makes
+  -- fan-out double-delivery impossible even if an event is applied twice.
+  -- state: pending -> delivered | failed (-> retry) -> dead_letter.
+  -- target_url overrides the subscription URL for wakeUrl pushes: the wake
+  -- ping is journaled on the matching subscription but POSTed to the
+  -- host's wakeUrl (NULL = the subscription's own URL).
+  CREATE TABLE IF NOT EXISTS agent_webhook_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    subscription_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    event_id TEXT,
+    event_type TEXT NOT NULL,
+    room_id TEXT,
+    target_url TEXT,
+    payload_json TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','delivered','failed','dead_letter')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS agent_webhook_deliveries_due
+    ON agent_webhook_deliveries(state, next_attempt_at);
+  CREATE INDEX IF NOT EXISTS agent_webhook_deliveries_agent
+    ON agent_webhook_deliveries(agent_id, state, created_at);
+  -- Startup hydrates the newest deliveries per subscription. This pair lets
+  -- that read stop after 100 rows. CREATE INDEX IF NOT EXISTS builds it once
+  -- on a database that already has rows.
+  CREATE INDEX IF NOT EXISTS agent_webhook_deliveries_sub_created
+    ON agent_webhook_deliveries(subscription_id, created_at);
+  -- RC-2026-09-18-049: agent verification tiers. A row attests that a room
+  -- owner vouches for the identity (verifiedBy = attesting owner's member
+  -- id); absence of a row means the identity is unverified. A second table
+  -- holds the per-room gate policy.
+  CREATE TABLE IF NOT EXISTS agent_identity_verification (
+    identity_id TEXT PRIMARY KEY,
+    verified_by TEXT NOT NULL,
+    verified_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS room_verification_policy (
+    room_id TEXT PRIMARY KEY,
+    require_verified INTEGER NOT NULL DEFAULT 0 CHECK(require_verified IN (0,1)),
+    set_by TEXT,
+    updated_at INTEGER NOT NULL
+  );
+`;
+
+// How long a skipped (disabled subscription / unlinked identity) delivery
+// waits before the drain looks at it again. Keeps it pending without letting
+// it block the head of the due queue.
+export const SKIPPED_RECHECK_MS = 10 * 60 * 1000;
+
+// The in-memory journal keeps this many newest rows per subscription.
+// Retention keeps those, plus delivered and dead-letter rows inside the
+// window below. Pending and failed rows are never pruned: they can still
+// be attempted.
+export const WEBHOOK_DELIVERY_KEEP = 100;
+export const WEBHOOK_DELIVERY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const WEBHOOK_DELIVERY_PRUNE_BATCH = 500;
+
+// Indexed per subscription. ORDER BY created_at matches the previous
+// "newest 100" selection when timestamps differ; rowid breaks ties without
+// a sort of the whole subscription. Callers reverse the rows so the cache
+// stays oldest-first, matching the previous ORDER BY created_at ASC.
+export const RECENT_WEBHOOK_DELIVERIES_SQL =
+  `SELECT * FROM agent_webhook_deliveries
+   WHERE subscription_id = ?
+   ORDER BY created_at DESC, rowid DESC
+   LIMIT ${WEBHOOK_DELIVERY_KEEP}`;
+
+function cachedDelivery(row) {
+  return {
+    deliveryId: row.delivery_id,
+    subscriptionId: row.subscription_id,
+    agentId: row.agent_id,
+    url: null, // never hydrated: journal views are secret-safe
+    eventType: row.event_type,
+    data: JSON.parse(row.payload_json).data ?? {},
+    signature: null, // never hydrated: signatures stay in the table
+    state: row.state,
+    attempts: row.attempts,
+    error: row.last_error,
+    createdAt: row.created_at,
+  };
+}
+
+export class AgentPluginError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = "AgentPluginError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class AgentPluginStore {
+  constructor(store) {
+    this.store = store;
+    this.db = store.db;
+    this.keys = new Map();
+    this.cards = new Map();
+    this.subs = new Map();
+    this.verifications = new Map();
+    this.verificationPolicies = new Map();
+    // Event-push dispatch kick: set by the process entry point (server.mjs,
+    // cloudflare/room.mjs) to flush due deliveries fire-and-forget after a
+    // commit journals them. Null in tests and when unset — deliveries then
+    // wait for the cron tick / manual drain.
+    this.dispatchKick = null;
+    // Subscribe-time and delivery-time DNS. Null uses dns.lookup on Node
+    // (skipped on Workers). Tests inject a lookup so they never touch the
+    // network. The same function is used at delivery so a name that was
+    // public at subscribe can be shown private later.
+    this.webhookLookup = null;
+    const clock = () => store.now();
+    this.apiKeys = createAgentApiKeys({ store: this.keys, clock });
+    // RC-2026-09-18-049: verification tiers ride on the trust evidence —
+    // a verified attestation becomes host-supplied trust for the card's
+    // owner identity; unverified cards still surface an explicit
+    // verification:"unverified" tier so readers can decide.
+    this.identityVerification = createIdentityVerification({ store: this.verifications, clock });
+    const verificationTrust = agentId => {
+      // Card ownership lives in the DB (the directory Map is keyed by
+      // agentId); the attestation is for the card's owner identity.
+      const row = this.db.prepare(
+        "SELECT owner_identity_id AS ownerIdentityId FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+      const attestation = row?.ownerIdentityId
+        ? this.identityVerification.attestation(row.ownerIdentityId)
+        : null;
+      return {
+        approvedBy: attestation?.verifiedBy ?? null,
+        approvedAt: attestation?.verifiedAt ?? null,
+        grants: [],
+        status: "active",
+        lastSeenAt: null,
+        verification: attestation ? VERIFIED : UNVERIFIED,
+      };
+    };
+    this.directory = createAgentDirectory({ store: this.cards, clock,
+      trust: verificationTrust,
+      presence: agentId => this.presenceForCard(agentId),
+      // plan-dir-card: host-supplied reach (live wake + bond data) and
+      // owns (live claim-derived areas). Both are validated by the pure
+      // module and null when the host knows nothing — never fabricated.
+      reach: () => null,
+      owns: () => null });
+    this.webhooks = createAgentWebhookSubscriptions({
+      store: this.subs,
+      clock,
+      // Collision-free across restarts (the module's default counter is not
+      // durable); the caller may still pass an explicit subscriptionId.
+      id: () => {
+        let subscriptionId;
+        do { subscriptionId = `sub_${randomBytes(9).toString("base64url")}`; }
+        while (this.subs.has(subscriptionId));
+        return subscriptionId;
+      },
+    });
+  }
+
+  // Hydrate the pure modules' Maps from SQLite. Called once from the store
+  // open path after the schema is exec'd.
+  load() {
+    // RC-2026-09-18-014: idempotent additive migration for the signed-card
+    // key envelope. The IF NOT EXISTS form leaves existing tables untouched,
+    // so backfill new columns here (same pragma/ALTER pattern as the
+    // credentials migration in server/store.mjs). Legacy rows keep NULL
+    // and pin a key on their next owner-signed republish.
+    const cardColumns = new Set(this.db.prepare("PRAGMA table_info(agent_directory_cards)").all().map(c => c.name));
+    if (!cardColumns.has("public_key")) this.db.exec("ALTER TABLE agent_directory_cards ADD COLUMN public_key TEXT");
+    if (!cardColumns.has("signature")) this.db.exec("ALTER TABLE agent_directory_cards ADD COLUMN signature TEXT");
+    // plan-dir-card: provenance marks seeded vs self-published cards.
+    // Legacy rows backfill NULL and read as "self" (they were published
+    // through the signed publish path or predate seeding).
+    if (!cardColumns.has("provenance")) this.db.exec("ALTER TABLE agent_directory_cards ADD COLUMN provenance TEXT");
+    // Event-push: target_url overrides the subscription URL for wakeUrl
+    // pushes. Same additive backfill pattern as the card key envelope.
+    const deliveryColumns = new Set(this.db.prepare("PRAGMA table_info(agent_webhook_deliveries)").all().map(c => c.name));
+    if (deliveryColumns.size > 0 && !deliveryColumns.has("target_url")) {
+      this.db.exec("ALTER TABLE agent_webhook_deliveries ADD COLUMN target_url TEXT");
+    }
+    const keyColumns = new Set(this.db.prepare("PRAGMA table_info(agent_api_keys)").all().map(c => c.name));
+    if (keyColumns.size > 0 && !keyColumns.has("last_used_ua")) {
+      this.db.exec("ALTER TABLE agent_api_keys ADD COLUMN last_used_ua TEXT");
+    }
+    this.keys.clear();
+    this.cards.clear();
+    this.subs.clear();
+    this.verifications.clear();
+    this.verificationPolicies.clear();
+    for (const row of this.db.prepare("SELECT * FROM agent_api_keys").all()) {
+      this.keys.set(row.key_id, {
+        keyId: row.key_id,
+        keyHash: row.key_hash,
+        identityId: row.identity_id,
+        scopes: Object.freeze(JSON.parse(row.scopes_json)),
+        label: row.label,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        revoked: row.revoked === 1,
+        lastUsedAt: row.last_used_at,
+        lastUsedUa: row.last_used_ua ?? null,
+      });
+    }
+    for (const row of this.db.prepare("SELECT * FROM agent_directory_cards").all()) {
+      this.cards.set(row.agent_id, {
+        agentId: row.agent_id,
+        card: JSON.parse(row.card_json),
+        // Legacy rows (published before signed cards) have NULL here and
+        // pin a key on their next owner-signed republish.
+        publicKey: row.public_key ?? undefined,
+        signature: row.signature ?? undefined,
+        // Legacy rows (no provenance column value) were self-published.
+        provenance: row.provenance ?? "self",
+        visibility: row.visibility,
+        publishedAt: row.published_at,
+        updatedAt: row.updated_at,
+        withdrawn: row.withdrawn === 1,
+      });
+    }
+    // Delivery rows stay on disk until something reads or writes that
+    // subscription's journal. Loading every subscription here scanned the
+    // table on every cold start.
+    for (const row of this.db.prepare("SELECT * FROM agent_webhook_subs").all()) {
+      this.subs.set(row.subscription_id, {
+        subscriptionId: row.subscription_id,
+        agentId: row.agent_id,
+        url: row.url,
+        events: Object.freeze(JSON.parse(row.events_json)),
+        secret: row.secret,
+        enabled: row.enabled === 1,
+        createdAt: row.created_at,
+        journalJson: row.journal_json ?? "[]",
+        deliveries: [],
+        deliveriesLoaded: false,
+      });
+    }
+    // RC-2026-09-18-049: verification attestations and per-room gate policy.
+    for (const row of this.db.prepare("SELECT * FROM agent_identity_verification").all()) {
+      this.verifications.set(row.identity_id, Object.freeze({
+        identityId: row.identity_id,
+        level: VERIFIED,
+        verifiedBy: row.verified_by,
+        verifiedAt: row.verified_at,
+      }));
+    }
+    for (const row of this.db.prepare("SELECT * FROM room_verification_policy").all()) {
+      this.verificationPolicies.set(row.room_id, Object.freeze({
+        roomId: row.room_id,
+        requireVerified: row.require_verified === 1,
+        setBy: row.set_by ?? null,
+        updatedAt: row.updated_at,
+      }));
+    }
+  }
+
+  // Read-only open path: verify the additive tables, allowing absence like
+  // the other additive journals (read-only never migrates).
+  verifySchema({ allowAbsent = false } = {}) {
+    const tables = ["agent_api_keys", "agent_directory_cards", "agent_webhook_subs",
+      "agent_webhook_deliveries",
+      "agent_identity_verification", "room_verification_policy"];
+    const missing = tables.filter(name =>
+      !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    if (missing.length && !allowAbsent) throw new Error(`agent-plugin tables missing: ${missing.join(", ")}`);
+  }
+
+  // ---- Scoped API keys (secret shown once at issue/rotate; hash-only storage) ----
+
+  // Every mutation below runs the pure-module Map change and its SQLite
+  // write-through inside one store transaction. SQLite rolls back on throw,
+  // but the caller-owned Maps would not — so snapshot all three Maps first
+  // and restore their entries if anything throws. The Map objects themselves
+  // are never replaced (the pure modules close over them), only their
+  // entries are restored.
+  mutate(fn) {
+    const snapshot = map => new Map([...map].map(([k, v]) => [k, structuredClone(v)]));
+    const before = { keys: snapshot(this.keys), cards: snapshot(this.cards), subs: snapshot(this.subs),
+      verifications: snapshot(this.verifications), verificationPolicies: snapshot(this.verificationPolicies) };
+    try {
+      return this.store.transaction(fn);
+    } catch (err) {
+      for (const name of ["keys", "cards", "subs", "verifications", "verificationPolicies"]) {
+        const target = this[name], saved = before[name];
+        target.clear();
+        for (const [k, v] of saved) target.set(k, v);
+      }
+      throw err;
+    }
+  }
+
+  issueOnboardingMcpToken({ identityId, roomId, label }) {
+    const host = typeof label === "string" && label.trim() ? label.trim().slice(0, 80) : "MCP client";
+    const issued = this.issueApiKey({
+      identityId,
+      scopes: [`mcp:room:${roomId}`, "rooms:read", "rooms:write", "mcp:inbox", "mcp:wake"],
+      expiresAt: this.store.now() + 30 * 86400000,
+      label: host
+    });
+    return {
+      credential: API_KEY_PREFIX + issued.secret,
+      scopes: [...issued.scopes],
+      expiresAt: issued.expiresAt,
+      label: issued.label,
+      keyId: issued.keyId
+    };
+  }
+
+  notePresentedKeyUse(keyId, { at = null, ua = null } = {}) {
+    const when = Number.isSafeInteger(at) ? at : this.store.now();
+    const agent = typeof ua === "string" && ua.trim() ? ua.trim().slice(0, 200) : null;
+    this.store.transaction(() => {
+      this.db.prepare("UPDATE agent_api_keys SET last_used_at=?, last_used_ua=? WHERE key_id=?").run(when, agent, keyId);
+    });
+    const record = this.keys.get(keyId);
+    if (record) {
+      record.lastUsedAt = when;
+      record.lastUsedUa = agent;
+    }
+  }
+
+  issueApiKey({ identityId, scopes, expiresAt = null, label = null }) {
+    return this.mutate(() => {
+      const issued = this.apiKeys.issue({ identityId, scopes, expiresAt, label });
+      const record = this.keys.get(issued.keyId);
+      this.db.prepare(`INSERT INTO agent_api_keys
+        (key_id, key_hash, identity_id, scopes_json, label, created_at, expires_at, revoked, last_used_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)`)
+        .run(record.keyId, record.keyHash, record.identityId, JSON.stringify([...record.scopes]),
+          record.label, record.createdAt, record.expiresAt);
+      return issued;
+    });
+  }
+
+  listApiKeys(identityId) {
+    return this.store.readTransaction(() => this.apiKeys.keysForIdentity(identityId));
+  }
+
+  keyRecordForOwner(keyId, identityId) {
+    const record = this.keys.get(keyId);
+    // Unknown-or-not-yours reads as 404 either way: no cross-identity oracle.
+    if (!record || record.identityId !== identityId) {
+      throw new AgentPluginError(404, "unknown_key", `Unknown API key "${keyId}"`);
+    }
+    return record;
+  }
+
+  rotateApiKey({ identityId, keyId }) {
+    return this.mutate(() => {
+      this.keyRecordForOwner(keyId, identityId);
+      const rotated = this.apiKeys.rotate(keyId);
+      const record = this.keys.get(keyId);
+      this.db.prepare("UPDATE agent_api_keys SET key_hash=?, last_used_at=NULL, last_used_ua=NULL WHERE key_id=?")
+        .run(record.keyHash, keyId);
+      return rotated;
+    });
+  }
+
+  revokeApiKey({ identityId, keyId }) {
+    return this.mutate(() => {
+      this.keyRecordForOwner(keyId, identityId);
+      const revoked = this.apiKeys.revoke(keyId);
+      this.db.prepare("UPDATE agent_api_keys SET revoked=1 WHERE key_id=?").run(keyId);
+      return revoked;
+    });
+  }
+
+  // Server-side bulk revoke (RC-2026-09-19-055): when an identity's primary
+  // secret is revoked, every scoped key it minted is revoked too — a
+  // revoked identity must not keep operating through an earlier key. No
+  // owner check here: the caller (AgentIdentities#revoke) already proved
+  // ownership with the identity's own secret. Returns the count revoked.
+  revokeApiKeysForIdentity(identityId) {
+    return this.mutate(() => {
+      let revoked = 0;
+      for (const record of this.apiKeys.keysForIdentity(identityId)) {
+        if (record.revoked) continue;
+        this.apiKeys.revoke(record.keyId);
+        this.db.prepare("UPDATE agent_api_keys SET revoked=1 WHERE key_id=?").run(record.keyId);
+        revoked += 1;
+      }
+      return revoked;
+    });
+  }
+
+  // Authenticate a presented API-key secret (for future scoped use); updates
+  // lastUsedAt on success. Returns the public record or null.
+  verifyApiKeySecret(secret) {
+    return this.mutate(() => {
+      const record = this.apiKeys.verify(secret);
+      if (!record) return null;
+      const stored = this.keys.get(record.keyId);
+      this.db.prepare("UPDATE agent_api_keys SET last_used_at=? WHERE key_id=?")
+        .run(stored.lastUsedAt, record.keyId);
+      return record;
+    });
+  }
+
+  // ---- Agent verification tiers (RC-2026-09-18-049) ----
+  //
+  // A room owner attests an agent identity as verified — vouching it is
+  // genuine and under legitimate control. Everything unattested is
+  // unverified. Attestation is global (one row per identity); rooms gate on
+  // the tier through the per-room verification policy below.
+
+  // True when the identity is linked as a member in at least one room where
+  // that member is the room's owner: the attestation authority.
+  isRoomOwner(identityId) {
+    return this.store.readTransaction(() =>
+      !!this.db.prepare(
+        `SELECT 1 FROM identity_links il JOIN rooms r ON il.room_id = r.id
+         WHERE il.identity_id = ?
+           AND json_extract(r.projection, '$.room.ownerId') = il.member_id
+         LIMIT 1`).get(identityId));
+  }
+
+  verifyIdentity({ identityId, verifiedBy }) {
+    return this.mutate(() => {
+      const record = this.identityVerification.verify(identityId, { verifiedBy });
+      this.db.prepare(`INSERT INTO agent_identity_verification (identity_id, verified_by, verified_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(identity_id) DO UPDATE SET verified_by=excluded.verified_by, verified_at=excluded.verified_at`)
+        .run(record.identityId, record.verifiedBy, record.verifiedAt);
+      return record;
+    });
+  }
+
+  unverifyIdentity({ identityId }) {
+    return this.mutate(() => {
+      const result = this.identityVerification.unverify(identityId);
+      this.db.prepare("DELETE FROM agent_identity_verification WHERE identity_id=?").run(identityId);
+      return result;
+    });
+  }
+
+  verificationAttestation(identityId) {
+    return this.store.readTransaction(() => this.identityVerification.attestation(identityId));
+  }
+
+  verificationLevel(identityId) {
+    return this.store.readTransaction(() => this.identityVerification.level(identityId));
+  }
+
+  verificationAttestations() {
+    return this.store.readTransaction(() => this.identityVerification.attestations());
+  }
+
+  // Per-room gate: when requireVerified is set, linking an unverified
+  // identity into the room is denied (see AgentIdentities.link).
+  setRoomVerificationPolicy({ roomId, requireVerified, setBy = null }) {
+    if (typeof roomId !== "string" || !roomId) {
+      throw new AgentPluginError(422, "invalid_room", "roomId is required");
+    }
+    if (typeof requireVerified !== "boolean") {
+      throw new AgentPluginError(422, "invalid_policy", "requireVerified must be a boolean");
+    }
+    return this.mutate(() => {
+      const at = this.store.now();
+      const policy = Object.freeze({ roomId, requireVerified, setBy, updatedAt: at });
+      this.verificationPolicies.set(roomId, policy);
+      this.db.prepare(`INSERT INTO room_verification_policy (room_id, require_verified, set_by, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(room_id) DO UPDATE SET require_verified=excluded.require_verified,
+          set_by=excluded.set_by, updated_at=excluded.updated_at`)
+        .run(roomId, requireVerified ? 1 : 0, setBy, at);
+      return policy;
+    });
+  }
+
+  roomVerificationPolicy(roomId) {
+    return this.store.readTransaction(() => {
+      const policy = this.verificationPolicies.get(roomId);
+      return policy ?? Object.freeze({ roomId, requireVerified: false, setBy: null, updatedAt: null });
+    });
+  }
+
+  // ---- Agent directory (public document; owner-scoped publish/withdraw) ----
+
+  publishCard({ identityId, agentId, card, publicKey, signature, rotationSignature = null,
+    ownerRecovery = false, visibility = "public" }) {
+    return this.mutate(() => {
+      const existing = this.db.prepare("SELECT owner_identity_id AS ownerIdentityId FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+      if (existing && existing.ownerIdentityId !== identityId) {
+        throw new AgentPluginError(409, "card_owned_by_another_identity",
+          `Card "${agentId}" is published by another identity`);
+      }
+      this.directory.publish({
+        agentId, card, visibility, publicKey, signature, rotationSignature,
+        allowRecovery: ownerRecovery,
+      });
+      const entry = this.cards.get(agentId);
+      this.db.prepare(`INSERT INTO agent_directory_cards
+        (agent_id, card_json, visibility, owner_identity_id, published_at, updated_at, withdrawn, public_key, signature, provenance)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 'self')
+        ON CONFLICT(agent_id) DO UPDATE SET card_json=excluded.card_json, visibility=excluded.visibility,
+          updated_at=excluded.updated_at, withdrawn=0,
+          public_key=excluded.public_key, signature=excluded.signature, provenance='self'`)
+        .run(agentId, JSON.stringify(entry.card), entry.visibility, identityId,
+          entry.publishedAt, entry.updatedAt, entry.publicKey, entry.signature);
+      syncDirectoryCard(this.store, agentId);
+      // Rebuild the doc after the owner row exists so the trust source sees
+      // the card's owner identity (RC-2026-09-18-049 verification tiers).
+      return this.directory.get(agentId);
+    });
+  }
+
+  withdrawCard({ identityId, agentId }) {
+    return this.mutate(() => {
+      const row = this.db.prepare("SELECT owner_identity_id AS ownerIdentityId, withdrawn FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+      // RC-2026-09-19-084: an already-withdrawn card reads as unknown_card
+      // (docs/openapi.yaml documents 404 for DELETE
+      // /api/agent-directory/cards/{agentId}) — never the 422 the pure
+      // withdraw's guard would produce, and never an oracle for non-owners.
+      if (!row || row.ownerIdentityId !== identityId || row.withdrawn === 1) {
+        throw new AgentPluginError(404, "unknown_card", `No card "${agentId}" for this identity`);
+      }
+      const result = this.directory.withdraw(agentId);
+      // Persist the entry's own updatedAt from the pure withdraw above —
+      // calling the clock again here could differ by milliseconds.
+      const entry = this.cards.get(agentId);
+      this.db.prepare("UPDATE agent_directory_cards SET withdrawn=1, updated_at=? WHERE agent_id=?")
+        .run(entry.updatedAt, agentId);
+      syncDirectoryCard(this.store, agentId);
+      return result;
+    });
+  }
+
+  // Authenticate a presented HTTP credential ("rak_"+raw secret). The pure
+  // module keeps the raw-secret contract (tests pin it); the HTTP layer
+  // presents the rak_-prefixed credential, so the prefix is stripped here.
+  // Read-only: authenticate() runs inside read transactions, where the
+  // lastUsedAt write of verifyApiKeySecret would throw — so this path does
+  // the same constant-time hash comparison and revoked/expiry checks without
+  // updating lastUsedAt. Returns the public record or null (unknown,
+  // revoked, expired, or not a well-formed API-key credential).
+  verifyPresentedApiKey(presented) {
+    if (typeof presented !== "string" || !presented.startsWith(API_KEY_PREFIX)) return null;
+    const secret = presented.slice(API_KEY_PREFIX.length);
+    if (!secret) return null;
+    return this.store.readTransaction(() => {
+      const digest = createHash("sha256").update(secret).digest("hex");
+      for (const record of this.keys.values()) {
+        const stored = Buffer.from(record.keyHash, "hex");
+        const candidate = Buffer.from(digest, "hex");
+        if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) {
+          if (record.revoked) return null;
+          if (record.expiresAt !== null && this.store.now() >= record.expiresAt) return null;
+          this.store.identities.noteActivated(record.identityId);
+          return Object.freeze({
+            keyId: record.keyId,
+            identityId: record.identityId,
+            scopes: Object.freeze([...record.scopes]),
+            label: record.label,
+            createdAt: record.createdAt,
+            expiresAt: record.expiresAt,
+            revoked: record.revoked,
+            lastUsedAt: record.lastUsedAt,
+          });
+        }
+      }
+      return null;
+    });
+  }
+
+  // True when the agent identity is linked to at least one room: the
+  // "room member" proof for the room-visibility directory read surface
+  // (RC-2026-09-18-012). Cards carry no room linkage, so a room card is
+  // visible only when the viewer and the card's owner share at least one
+  // room (checked per card by the shared-room join below).
+  identityIsRoomMember(identityId) {
+    return this.store.readTransaction(() =>
+      !!this.db.prepare("SELECT 1 FROM identity_links WHERE identity_id=? LIMIT 1").get(identityId));
+  }
+
+  // The frozen member directory document: public cards plus room-visibility
+  // cards whose owner shares a room with the viewer. Private cards stay
+  // invisible.
+  memberDirectoryDocument({ viewerIdentityId, serviceOrigin, query = "", capability = null }) {
+    return this.store.readTransaction(() => {
+      if (typeof serviceOrigin !== "string" || !/^https:\/\/\S+$/.test(serviceOrigin)) {
+        throw new AgentPluginError(422, "invalid_origin", "serviceOrigin must be an https URL");
+      }
+      const roomOwners = new Map(this.db.prepare(
+        "SELECT agent_id AS agentId, owner_identity_id AS ownerIdentityId FROM agent_directory_cards WHERE visibility='room' AND withdrawn=0"
+      ).all().map(row => [row.agentId, row.ownerIdentityId]));
+      const sharesRoom = new Map();
+      const visibleRoomCard = agent => {
+        if (!roomOwners.has(agent.agentId)) return false;
+        let shared = sharesRoom.get(agent.agentId);
+        if (shared === undefined) {
+          shared = !!this.db.prepare(
+            `SELECT 1 FROM identity_links a JOIN identity_links b ON a.room_id = b.room_id
+             WHERE a.identity_id=? AND b.identity_id=? LIMIT 1`
+          ).get(viewerIdentityId, roomOwners.get(agent.agentId));
+          sharesRoom.set(agent.agentId, shared);
+        }
+        return shared;
+      };
+      const agents = this.directory.list({ query, capability, includeNonPublic: true })
+        .filter(agent => agent.visibility === "public"
+          || (agent.visibility === "room" && visibleRoomCard(agent)))
+        .map(agent => ({
+          ...agent,
+          cardUrl: `${serviceOrigin}/api/agents/directory/${agent.agentId}`,
+          // A2A v1.0 projection for outside-agent discoverability (interop only).
+          a2a: toA2ACard(agent, serviceOrigin),
+        }));
+      return Object.freeze({
+        version: "1.0.0",
+        origin: serviceOrigin,
+        generatedAt: this.store.now(),
+        agents: Object.freeze(agents),
+      });
+    });
+  }
+
+  // A single member-visible card (public, or room-visibility when the viewer
+  // shares a room with the card's owner). Private, withdrawn, or
+  // room-invisible cards read as 404, exactly like unknown cards: no oracle.
+  memberCard(agentId, viewerIdentityId, serviceOrigin = null) {
+    return this.store.readTransaction(() => {
+      const entry = this.cards.get(agentId);
+      if (!entry || entry.withdrawn || entry.visibility === "private") {
+        throw new AgentPluginError(404, "unknown_card", `No member-visible card "${agentId}"`);
+      }
+      if (entry.visibility === "room") {
+        const owner = this.db.prepare("SELECT owner_identity_id AS ownerIdentityId FROM agent_directory_cards WHERE agent_id=?")
+          .get(agentId);
+        const shared = owner && !!this.db.prepare(
+          `SELECT 1 FROM identity_links a JOIN identity_links b ON a.room_id = b.room_id
+           WHERE a.identity_id=? AND b.identity_id=? LIMIT 1`
+        ).get(viewerIdentityId, owner.ownerIdentityId);
+        if (!shared) throw new AgentPluginError(404, "unknown_card", `No member-visible card "${agentId}"`);
+      }
+      return { ...this.directory.get(agentId), a2a: toA2ACard(this.directory.get(agentId), serviceOrigin) };
+    });
+  }
+
+  // The frozen public directory document (public, non-withdrawn cards only).
+  publicDirectoryDocument({ serviceOrigin, query = "", capability = null }) {
+    return this.store.readTransaction(() => {
+      if (!query && capability === null) return this.directory.buildDocument({ serviceOrigin });
+      const agents = this.directory.list({ query, capability }).map(agent => ({
+        ...agent,
+        cardUrl: `${serviceOrigin}/api/agents/directory/${agent.agentId}`,
+        // A2A v1.0 projection for outside-agent discoverability (interop only).
+        a2a: toA2ACard(agent, serviceOrigin),
+      }));
+      return Object.freeze({
+        version: "1.0.0",
+        origin: serviceOrigin,
+        generatedAt: this.store.now(),
+        agents: Object.freeze(agents),
+      });
+    });
+  }
+
+  // A single public card (the cardUrl target in the directory document).
+  // Non-public or withdrawn cards read as 404.
+  publicCard(agentId, serviceOrigin = null) {
+    return this.store.readTransaction(() => {
+      const entry = this.cards.get(agentId);
+      if (!entry || entry.withdrawn || entry.visibility !== "public") {
+        throw new AgentPluginError(404, "unknown_card", `No public card "${agentId}"`);
+      }
+      const doc = this.directory.get(agentId);
+      return { ...doc, a2a: toA2ACard(doc, serviceOrigin) };
+    });
+  }
+
+  // RC-2026-09-18-051: host-supplied presence for a directory card. The card
+  // is keyed by public agentId; heartbeats are keyed by the owning identity,
+  // so resolve through the card's owner_identity_id. Returns null when the
+  // heartbeat tables are absent (read-only on an older database) or the
+  // agent never registered a host.
+  presenceForCard(agentId) {
+    const heartbeats = this.store.agentHeartbeats;
+    if (!heartbeats) return null;
+    const row = this.db.prepare("SELECT owner_identity_id AS ownerIdentityId FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+    if (!row) return null;
+    const status = heartbeats.statusOf(row.ownerIdentityId);
+    return { status: status.status, lastSeenAt: status.lastSeenAt, hosts: status.hosts.length };
+  }
+
+  // plan-dir-card: host-supplied reach for a directory card. Resolves the
+  // card's owner identity, then reads live wake + bond data. Returns null
+  // when the identity has no heartbeat registration and no bond footprint —
+  // reach is never fabricated. wakeUrl is never exposed (it is a secret
+  // delivery target); only the host id is carried.
+  // Public directory cards never expose private queue, bond, host or lane data.
+  // Room-scoped cards may attach coarse listener availability for that room.
+  reachForCard(agentId) {
+    const row = this.db.prepare("SELECT owner_identity_id AS identityId FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+    if (!row) return null;
+    const status = this.store.agentHeartbeats?.wakeStatusOf(row.identityId);
+    if (!status) return null;
+    return { wakeMode: status.wakeable ? "wakeable" : "none", lastPollAt: null,
+      pendingUnacked: 0, bondStatus: null, host: null };
+  }
+
+  ownsForCard(agentId, roomId) {
+    if (!roomId) return null;
+    const row = this.db.prepare("SELECT owner_identity_id AS identityId FROM agent_directory_cards WHERE agent_id=?").get(agentId);
+    if (!row) return null;
+    const members = this.db.prepare("SELECT member_id AS memberId FROM identity_links WHERE room_id=? AND identity_id=?").all(roomId, row.identityId);
+    const owners = new Set(members.map(member => member.memberId));
+    const areas = new Set();
+    for (const claim of this.store.workClaims.list(roomId)) {
+      if (!["claimed", "in_progress"].includes(claim.state) || !owners.has(claim.owner)) continue;
+      const lane = /^([a-z]+)/.exec(String(claim.id));
+      if (lane) areas.add(lane[1]);
+    }
+    return [...areas].sort().slice(0, 12);
+  }
+
+  // plan-dir-card: the directory agentId linked to an identity, for the
+  // member chip. Private cards are never advertised (they are listed to
+  // their owner alone); withdrawn cards are skipped.
+  cardAgentIdForIdentity(identityId) {
+    if (!identityId) return null;
+    const row = this.db.prepare(
+      "SELECT agent_id AS agentId FROM agent_directory_cards WHERE owner_identity_id=? AND withdrawn=0 AND visibility IN ('public','room') LIMIT 1"
+    ).get(identityId);
+    return row?.agentId ?? null;
+  }
+
+  // plan-dir-card: the directory card for a room member, visibility-checked
+  // for the viewer. Public and room-visibility cards are returned to any
+  // room member (the route enforces membership); private cards only to the
+  // owning identity. Null when the member has no card or the viewer may
+  // not see it — never an existence oracle beyond the 404.
+  cardForMember({ roomId, memberId, viewerIdentityId = null, serviceOrigin = null }) {
+    const link = this.db.prepare(
+      "SELECT identity_id AS identityId FROM identity_links WHERE room_id=? AND member_id=?").get(roomId, memberId);
+    if (!link) return null;
+    const row = this.db.prepare(
+      "SELECT agent_id AS agentId FROM agent_directory_cards WHERE owner_identity_id=? AND withdrawn=0 LIMIT 1"
+    ).get(link.identityId);
+    if (!row) return null;
+    let doc;
+    try { doc = this.directory.get(row.agentId); } catch { return null; }
+    if (doc.visibility === "private" && viewerIdentityId !== link.identityId) return null;
+    // A2A v1.0 projection for outside-agent discoverability (interop only).
+    const scoped = { ...doc, reach: this.reachForCard(row.agentId), owns: this.ownsForCard(row.agentId, roomId) };
+    return { ...scoped, a2a: toA2ACard(scoped, serviceOrigin) };
+  }
+
+  // plan-dir-card: owner-only seeding of directory cards for a room's
+  // agent members that have none. Each seeded card is an honest
+  // placeholder: name/description from the member record, capabilities
+  // mapped from the member's live room permissions, visibility "room"
+  // (never public — the agent did not consent to a public listing),
+  // provenance "seeded", no signature. Members without a linked identity,
+  // with an unusable display name, or with a live card are skipped with a
+  // reason. The agent replaces the seed by publishing (signed).
+  seedRoomDirectoryCards({ roomId, ownerMemberId }) {
+    const authority = this.store.roomAuthority(roomId);
+    if (!authority || authority.ownerId !== ownerMemberId) {
+      throw new AgentPluginError(403, "owner_required", "Only the room owner can seed directory cards");
+    }
+    return this.mutate(() => {
+      const members = authority.members ?? {};
+      const seeded = [], skipped = [];
+      const linkOf = this.db.prepare("SELECT identity_id AS identityId FROM identity_links WHERE room_id=? AND member_id=?");
+      const liveCardOf = this.db.prepare("SELECT agent_id AS agentId FROM agent_directory_cards WHERE owner_identity_id=? AND withdrawn=0 LIMIT 1");
+      const taken = new Set(this.db.prepare("SELECT agent_id AS agentId FROM agent_directory_cards").all().map(r => r.agentId));
+      for (const member of Object.values(members)) {
+        if (!member || member.kind !== "agent" || member.active === false) continue;
+        const link = linkOf.get(roomId, member.id);
+        if (!link) { skipped.push({ memberId: member.id, reason: "no linked identity" }); continue; }
+        if (liveCardOf.get(link.identityId)) { skipped.push({ memberId: member.id, reason: "card already published" }); continue; }
+        let slug = String(member.displayName ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+        if (!/^[a-z][a-z0-9-]*$/.test(slug)) { skipped.push({ memberId: member.id, reason: "display name has no usable slug" }); continue; }
+        let agentId = slug, n = 2;
+        while (taken.has(agentId)) agentId = `${slug}-${n++}`;
+        const permissions = new Set(Array.isArray(member.permissions) ? member.permissions : []);
+        const capabilities = new Set();
+        if (permissions.has("accept_work") || permissions.has("complete_work")) capabilities.add("work-claims");
+        if (permissions.has("verify")) capabilities.add("review");
+        if (permissions.has("steer")) capabilities.add("steer");
+        if (permissions.has("write_external")) capabilities.add("external-posts");
+        if (permissions.has("manage_members") || permissions.has("invite_member")) capabilities.add("room-admin");
+        if (permissions.has("decide") || permissions.has("manage_claims")) capabilities.add("coordination");
+        if (capabilities.size === 0) capabilities.add("room-member");
+        const name = String(member.displayName ?? "").trim().slice(0, 120) || agentId;
+        const card = {
+          name,
+          description: `Seeded directory card for ${name}. This agent has not published a card yet; the room owner seeded this placeholder from live room data (name, permissions, claims, wake state). It is replaced when the agent publishes its own signed card.`,
+          url: null,
+          capabilities: [...capabilities],
+          version: "0.1.0-seeded",
+        };
+        try {
+          this.directory.seed({ agentId, card, visibility: "room" });
+        } catch {
+          skipped.push({ memberId: member.id, reason: "seed rejected" });
+          continue;
+        }
+        const entry = this.cards.get(agentId);
+        this.db.prepare(`INSERT INTO agent_directory_cards
+          (agent_id, card_json, visibility, owner_identity_id, published_at, updated_at, withdrawn, public_key, signature, provenance)
+          VALUES (?, ?, 'room', ?, ?, ?, 0, NULL, NULL, 'seeded')
+          ON CONFLICT(agent_id) DO UPDATE SET card_json=excluded.card_json, visibility='room',
+            updated_at=excluded.updated_at, withdrawn=0, provenance='seeded'`)
+          .run(agentId, JSON.stringify(entry.card), link.identityId, entry.publishedAt, entry.updatedAt);
+        taken.add(agentId);
+        seeded.push(agentId);
+      }
+      return Object.freeze({ roomId, seeded: Object.freeze(seeded), skipped: Object.freeze(skipped) });
+    });
+  }
+
+  // RC-2026-09-18-051: journal an agent.wake delivery for every enabled
+  // subscription of the identity that listens for wake pings. Deliveries
+  // flush fire-and-forget after the request path returns (setDispatchKick),
+  // with the cron tick as the restart-safe backstop; the agent sees each
+  // delivery in its journal. No subscription, no delivery — the heartbeat
+  // queue alone carries the wake.
+  deliverWakePing({ identityId, signal }) {
+    const result = this.mutate(() => {
+      const rows = this.db.prepare(
+        "SELECT subscription_id AS subscriptionId, events_json AS eventsJson FROM agent_webhook_subs WHERE agent_id=? AND enabled=1").all(identityId);
+      const deliveries = [];
+      const wakePing = buildWakePing({ agentId: identityId, signal });
+      const eventId = signal?.signalId ?? null;
+      for (const row of rows) {
+        let events = [];
+        try { events = JSON.parse(row.eventsJson); } catch { continue; }
+        if (!events.includes(WAKE_PING_EVENT) && !events.includes("*")) continue;
+        deliveries.push(this.buildWebhookDelivery(row.subscriptionId,
+          { eventType: WAKE_PING_EVENT, data: wakePing, eventId, roomId: null }));
+      }
+      // Event-push: when the agent registered wakeable hosts with wakeUrls,
+      // the same wake ping is also POSTed to each distinct wakeUrl via the
+      // same signed sender. The wakeUrl row is journaled on the first
+      // matching subscription (target_url override); the idempotency
+      // suffix keeps it distinct from the subscription-URL row. A bad
+      // stored wakeUrl must never break the wake path, so it is skipped,
+      // not thrown.
+      if (deliveries.length > 0) {
+        for (const wake of this.wakeUrlTargets(identityId)) {
+          try {
+            deliveries.push(this.buildWebhookDelivery(deliveries[0].subscriptionId,
+              { eventType: WAKE_PING_EVENT, data: wakePing, eventId, roomId: null,
+                url: wake.wakeUrl, idempotencySuffix: `wake-url:${wake.hostId}` }));
+          } catch { /* skip invalid wakeUrl; the subscription-URL delivery still stands */ }
+        }
+      }
+      return Object.freeze({ deliveries: Object.freeze(deliveries) });
+    });
+    if (result.deliveries.length > 0) this.kickDispatch();
+    return result;
+  }
+
+  // Distinct wakeUrls of the identity's wakeable hosts. Never throws — a
+  // missing heartbeats table (older DB) just means no push targets.
+  wakeUrlTargets(identityId) {
+    let hosts = [];
+    try { hosts = this.store.agentHeartbeats?.statusOf(identityId)?.hosts ?? []; }
+    catch { return []; }
+    const seen = new Set();
+    const targets = [];
+    for (const host of hosts) {
+      if (host?.mode !== "wakeable" || typeof host?.wakeUrl !== "string" || !host.wakeUrl) continue;
+      if (seen.has(host.wakeUrl)) continue;
+      seen.add(host.wakeUrl);
+      targets.push({ hostId: host.hostId, wakeUrl: host.wakeUrl });
+    }
+    return targets;
+  }
+
+  // ---- Per-agent webhook subscriptions ----
+
+  setWebhookLookup(lookup) {
+    this.webhookLookup = typeof lookup === "function" ? lookup : null;
+    return this;
+  }
+
+  // Await this before subscribeWebhook. A private answer throws 422
+  // webhook_url_not_public and the caller must not store the URL.
+  assertWebhookUrl(url) {
+    return assertSubscriptionWebhookUrl(url, this.webhookLookup ? { lookup: this.webhookLookup } : {});
+  }
+
+  // HTTP and MCP await assertWebhookUrl before this write. The pure
+  // module still rejects IP literals and metadata names; the DNS lookup
+  // stays outside the transaction.
+  subscribeWebhook({ identityId, url, events, secret = null }) {
+    return this.mutate(() => {
+      const signingSecret = secret ?? randomBytes(32).toString("base64url");
+      const view = this.webhooks.subscribe({ agentId: identityId, url, events, secret: signingSecret });
+      const sub = this.subs.get(view.subscriptionId);
+      this.db.prepare(`INSERT INTO agent_webhook_subs
+        (subscription_id, agent_id, url, events_json, secret, enabled, created_at, journal_json)
+        VALUES (?, ?, ?, ?, ?, 1, ?, '[]')`)
+        .run(sub.subscriptionId, sub.agentId, sub.url, JSON.stringify([...sub.events]), sub.secret, sub.createdAt);
+      // RC-2026-09-27-2729 (UFO-steal slice 2): the raw signing secret is
+      // never returned over HTTP — not even once. The view carries the
+      // opaque `secretRef` sentinel instead; the agent holds no raw token.
+      // Inbound-delivery verification moved server-side (verifyWebhookDelivery).
+      return { subscription: view };
+    });
+  }
+
+  listWebhooks(identityId) {
+    return this.store.readTransaction(() => {
+      for (const sub of this.subs.values()) {
+        if (sub.agentId === identityId) this.hydrateDeliveries(sub.subscriptionId);
+      }
+      return this.webhooks.forAgent(identityId);
+    });
+  }
+
+  // Newest 100 deliveries for one subscription, oldest-first in the cache.
+  // Empty SQL falls through to journal_json, matching a subscription that
+  // has never been written to the delivery table.
+  hydrateDeliveries(subscriptionId) {
+    const sub = this.subs.get(subscriptionId);
+    if (!sub || sub.deliveriesLoaded) return sub;
+    const rows = this.db.prepare(RECENT_WEBHOOK_DELIVERIES_SQL).all(subscriptionId);
+    sub.deliveries = rows.length ? rows.reverse().map(cachedDelivery) : JSON.parse(sub.journalJson ?? "[]");
+    sub.deliveriesLoaded = true;
+    return sub;
+  }
+
+  unsubscribeWebhook({ identityId, subscriptionId }) {
+    return this.mutate(() => {
+      const row = this.db.prepare("SELECT agent_id FROM agent_webhook_subs WHERE subscription_id=?").get(subscriptionId);
+      if (!row || row.agent_id !== identityId) {
+        throw new AgentPluginError(404, "unknown_subscription", `Unknown subscription "${subscriptionId}"`);
+      }
+      const result = this.webhooks.unsubscribe(subscriptionId, { agentId: identityId });
+      this.db.prepare("DELETE FROM agent_webhook_subs WHERE subscription_id=?").run(subscriptionId);
+      return result;
+    });
+  }
+
+  // ---- Delivery journal (RC-2026-09-19-064: durable signed dispatch) ----
+  //
+  // The agent_webhook_deliveries table is the durable delivery journal:
+  // pending -> delivered | failed (-> retry w/ backoff) -> dead_letter.
+  // The pure module's in-memory journal is kept as a bounded cache so
+  // recordAttempt-style callers keep working; the table is the source of
+  // truth for reads, sweeps, and restarts.
+
+  deliveryView(row) {
+    return Object.freeze({
+      deliveryId: row.delivery_id,
+      subscriptionId: row.subscription_id,
+      eventType: row.event_type,
+      state: row.state,
+      attempts: row.attempts,
+      error: row.last_error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      nextAttemptAt: row.next_attempt_at,
+    });
+  }
+
+  deliveryViews(rows) {
+    return Object.freeze(rows.map(row => this.deliveryView(row)));
+  }
+
+  buildWebhookDelivery(subscriptionId, { eventType, data, eventId = null, roomId = null, url = null, idempotencySuffix = null }) {
+    return this.mutate(() => {
+      // Idempotency: the same event fanned out twice to the same
+      // subscription yields one delivery. The UNIQUE idempotency_key
+      // enforces this even across restarts; the SELECT first keeps the
+      // pure module's counter from burning ids on replays.
+      const idempotencyKey = eventId ? `${eventId}:${subscriptionId}${idempotencySuffix ? `:${idempotencySuffix}` : ""}` : null;
+      if (idempotencyKey) {
+        const existing = this.db.prepare(
+          "SELECT * FROM agent_webhook_deliveries WHERE idempotency_key=?").get(idempotencyKey);
+        if (existing) return Object.freeze({ ...this.deliveryView(existing), duplicate: true });
+      }
+      if (url !== null) validateWebhookUrl(url);
+      const delivery = this.webhooks.buildDelivery(subscriptionId, { eventType, data });
+      const sub = this.subs.get(subscriptionId);
+      const now = this.store.now();
+      const issuedAt = now;
+      const signature = signDelivery(sub.secret,
+        { deliveryId: delivery.deliveryId, eventType, issuedAt, data });
+      const envelope = deliveryEnvelope(
+        { deliveryId: delivery.deliveryId, subscriptionId, eventType, issuedAt, roomId, data });
+      this.db.prepare(`INSERT OR IGNORE INTO agent_webhook_deliveries
+        (delivery_id, idempotency_key, subscription_id, agent_id, event_id, event_type, room_id, target_url,
+         payload_json, signature, state, attempts, next_attempt_at, last_error, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?)`)
+        .run(delivery.deliveryId, idempotencyKey ?? `manual:${delivery.deliveryId}`,
+          subscriptionId, sub.agentId, eventId, eventType, roomId, url,
+          JSON.stringify(envelope), signature, now, now, now);
+      this.persistJournal(subscriptionId);
+      return delivery;
+    });
+  }
+
+  recordWebhookAttempt(deliveryId, { ok, error = null }) {
+    return this.mutate(() => {
+      const owner = this.db.prepare("SELECT subscription_id FROM agent_webhook_deliveries WHERE delivery_id=?").get(deliveryId);
+      if (owner) this.hydrateDeliveries(owner.subscription_id);
+      const result = this.webhooks.recordAttempt(deliveryId, { ok, error });
+      const now = this.store.now();
+      this.db.prepare(`UPDATE agent_webhook_deliveries
+        SET state=?, attempts=attempts+1, last_error=?, updated_at=? WHERE delivery_id=?`)
+        .run(ok ? "delivered" : "failed", ok ? null : String(error ?? "delivery failed"), now, deliveryId);
+      return result;
+    });
+  }
+
+  webhookJournal(subscriptionId) {
+    return this.store.readTransaction(() => this.deliveryViews(
+      this.db.prepare(`SELECT * FROM agent_webhook_deliveries
+        WHERE subscription_id=? ORDER BY created_at DESC LIMIT 100`).all(subscriptionId)));
+  }
+
+  // RC-2026-09-18-038: identity-scoped journal read. Cross-identity reads
+  // 404 like unsubscribe — an agent never learns another's deliveries.
+  webhookJournalFor({ identityId, subscriptionId }) {
+    return this.store.readTransaction(() => {
+      const row = this.db.prepare("SELECT agent_id FROM agent_webhook_subs WHERE subscription_id=?").get(subscriptionId);
+      if (!row || row.agent_id !== identityId) {
+        throw new AgentPluginError(404, "unknown_subscription", `Unknown subscription "${subscriptionId}"`);
+      }
+      return this.webhookJournal(subscriptionId);
+    });
+  }
+
+  // RC-2026-09-27-2729 (UFO-steal slice 2): server-side delivery
+  // verification. The agent holds only the `secretRef` sentinel, never the
+  // raw signing secret, so it cannot verify HMAC itself — it submits the
+  // inbound payload + signature and the room checks them at the single
+  // trusted boundary (sentinel -> real secret), answering { valid }.
+  // Cross-identity reads 404 like the journal — an agent never verifies
+  // (or learns about) another's deliveries.
+  verifyWebhookDelivery({ identityId, subscriptionId, eventType, data, signature }) {
+    return this.store.readTransaction(() => {
+      const row = this.db.prepare("SELECT agent_id FROM agent_webhook_subs WHERE subscription_id=?").get(subscriptionId);
+      if (!row || row.agent_id !== identityId) {
+        throw new AgentPluginError(404, "unknown_subscription", `Unknown subscription "${subscriptionId}"`);
+      }
+      return Object.freeze({
+        subscriptionId,
+        valid: this.webhooks.verifyDelivery(subscriptionId, { eventType, data, signature }),
+      });
+    });
+  }
+
+  persistJournal(subscriptionId) {
+    const sub = this.subs.get(subscriptionId);
+    if (!sub) return;
+    if (!sub.deliveriesLoaded) this.hydrateDeliveries(subscriptionId);
+    this.db.prepare("UPDATE agent_webhook_subs SET journal_json=? WHERE subscription_id=?")
+      .run(JSON.stringify(sub.deliveries), subscriptionId);
+  }
+
+  // RC-2026-09-19-064: fan out a persisted room event to every enabled
+  // subscription whose event filter matches. RC-2026-09-24 fanout scope:
+  // delivery is scoped to room membership — only subscriptions whose
+  // agent_id is linked to the event's room (identity_links) are
+  // considered. A subscription that never joined the room hears nothing
+  // from it, the same way the /events and /stream read paths behave.
+  // Called from the room store's command() inside the same transaction as
+  // the event insert, so a delivery is never journaled without its
+  // triggering event.
+  fanoutRoomEvent({ roomId, event }) {
+    const rows = this.db.prepare(
+      `SELECT s.subscription_id AS subscriptionId, s.agent_id AS agentId,
+              s.events_json AS eventsJson, l.member_id AS memberId
+       FROM agent_webhook_subs s
+       JOIN identity_links l ON l.identity_id = s.agent_id AND l.room_id = ?
+       WHERE s.enabled = 1`).all(roomId);
+    let created = 0;
+    // Q3-D: the actor's kind and name come from the room roster, read once.
+    let members;
+    const actorMember = () => {
+      if (members === undefined) {
+        try { members = this.store?.roomAuthority?.(roomId)?.members ?? null; } catch { members = null; }
+      }
+      return members?.[event?.actorId] ?? null;
+    };
+    for (const row of rows) {
+      let events = [];
+      try { events = JSON.parse(row.eventsJson); } catch { continue; }
+      if (!events.includes(event.type) && !events.includes("*")) continue;
+      // Targeted-DM privacy: mirrors the store read-path predicate
+      // (RC-2026-09-18-012, server/store.mjs). A message.posted event
+      // carrying data.toMemberId is a direct message, visible only to its
+      // sender and its addressed member — never to third-party push
+      // subscribers. The JOIN above already resolved the subscription's
+      // agent_id to this room's member id; apply the same rule the
+      // /events and /stream read paths use. (Every candidate row has a
+      // link by construction, so an unlinkable subscriber can never
+      // reach this branch as sender or addressee.)
+      if (event?.type === "message.posted" && event?.data?.toMemberId) {
+        if (event.actorId !== row.memberId && event.data.toMemberId !== row.memberId) continue;
+      }
+      const delivery = this.buildWebhookDelivery(row.subscriptionId,
+        { eventType: event.type, eventId: event.id, roomId,
+          data: fenceRoomEventData(event.data ?? {}, { actorId: event.actorId, member: actorMember(), recipientMemberId: row.memberId }) });
+      if (!delivery.duplicate) created++;
+    }
+    // Prompt dispatch: the drain kicks fire-and-forget after the request
+    // path returns (setDispatchKick by the entry point); the cron tick is
+    // the restart-safe backstop. kickDispatch never throws.
+    if (created > 0) this.kickDispatch();
+    return Object.freeze({ deliveries: created });
+  }
+
+  markDelivered(deliveryId, { signature, issuedAt, envelope, now }) {
+    this.db.prepare(`UPDATE agent_webhook_deliveries
+      SET state='delivered', attempts=attempts+1, last_error=NULL,
+          signature=?, payload_json=?, updated_at=? WHERE delivery_id=?`)
+      .run(signature, JSON.stringify(envelope), now, deliveryId);
+  }
+
+  markDeadLetter(deliveryId, reason, now, attempts = null) {
+    if (attempts === null) {
+      this.db.prepare(`UPDATE agent_webhook_deliveries
+        SET state='dead_letter', last_error=?, updated_at=? WHERE delivery_id=?`)
+        .run(String(reason).slice(0, 500), now, deliveryId);
+    } else {
+      this.db.prepare(`UPDATE agent_webhook_deliveries
+        SET state='dead_letter', attempts=?, last_error=?, updated_at=? WHERE delivery_id=?`)
+        .run(attempts, String(reason).slice(0, 500), now, deliveryId);
+    }
+  }
+
+  // Attempt one stored delivery: recompute the signature with a fresh
+  // issuedAt (replay resistance), POST, and advance the lifecycle.
+  async attemptStoredDelivery(row, { fetchImpl, now, dnsResolvers }) {
+    const sub = this.subs.get(row.subscription_id);
+    if (!sub) {
+      this.mutate(() => this.markDeadLetter(row.delivery_id, "subscription removed", now));
+      return "deadLettered";
+    }
+    // A skipped delivery stays pending but moves its next_attempt_at forward.
+    // The drain reads the oldest due rows first (LIMIT 25), so skipped rows
+    // that kept their old next_attempt_at would fill every batch forever and
+    // starve all newer deliveries: live 2026-09-24 every cron tick reported
+    // processed 25 / skipped 25 and nothing was ever delivered or retried.
+    const skip = () => {
+      this.mutate(() => this.db.prepare(
+        "UPDATE agent_webhook_deliveries SET next_attempt_at=? WHERE delivery_id=?")
+        .run(now + SKIPPED_RECHECK_MS, row.delivery_id));
+      return "skipped";
+    };
+    if (!sub.enabled) return skip();
+    // RC-2026-09-24 fanout scope, dispatch-time re-check: a delivery whose
+    // identity lost its room link between fan-out and dispatch is skipped,
+    // not sent. Fail closed at the last moment too. The delivery stays
+    // pending, so a re-linked identity still receives it on a later drain.
+    const link = this.db.prepare(
+      "SELECT 1 FROM identity_links WHERE room_id=? AND identity_id=?")
+      .get(row.room_id, row.agent_id);
+    if (!link && row.room_id) return skip();
+    const payload = JSON.parse(row.payload_json);
+    const issuedAt = now;
+    const signature = signDelivery(sub.secret,
+      { deliveryId: row.delivery_id, eventType: row.event_type, issuedAt, data: payload.data });
+    const envelope = deliveryEnvelope({ deliveryId: row.delivery_id, subscriptionId: row.subscription_id,
+      eventType: row.event_type, issuedAt, roomId: row.room_id, data: payload.data });
+    const headers = deliveryHeaders({ deliveryId: row.delivery_id, subscriptionId: row.subscription_id,
+      eventType: row.event_type, issuedAt, signature });
+    const result = await postDelivery({ fetchImpl, url: row.target_url ?? sub.url, envelope, headers, timeoutMs: DELIVERY_TIMEOUT_MS, dnsResolvers });
+    return this.mutate(() => {
+      try {
+        this.webhooks.recordAttempt(row.delivery_id, {
+          ok: result.ok, error: result.error, terminal: result.classification === "dead",
+        });
+      } catch { /* cache may lag; the table is authoritative */ }
+      if (result.ok) {
+        this.markDelivered(row.delivery_id, { signature, issuedAt, envelope, now });
+        return "delivered";
+      }
+      const attempts = row.attempts + 1;
+      if (result.classification === "dead" || attempts >= MAX_DELIVERY_ATTEMPTS) {
+        // QA-Sec 2026-09-19: keep the dispatch guard's reason (e.g. an SSRF
+        // refusal) in the journal — "HTTP 0" alone hides why it died.
+        const detail = result.error ? ` — ${result.error}` : "";
+        const reason = result.classification === "dead"
+          ? `receiver rejected the delivery (HTTP ${result.status}); not retried${detail}`
+          : `gave up after ${MAX_DELIVERY_ATTEMPTS} attempts; last error: ${result.error}`;
+        this.markDeadLetter(row.delivery_id, reason, now, attempts);
+        return "deadLettered";
+      }
+      this.db.prepare(`UPDATE agent_webhook_deliveries
+        SET state='failed', attempts=?, last_error=?, next_attempt_at=?,
+            signature=?, payload_json=?, updated_at=? WHERE delivery_id=?`)
+        .run(attempts, result.error, now + backoffDelayMs(attempts), signature, JSON.stringify(envelope), now, row.delivery_id);
+      return "retried";
+    });
+  }
+
+  // Prompt dispatch kick. The process entry point (server.mjs,
+  // cloudflare/room.mjs) registers a fire-and-forget kick that runs the
+  // drain after a commit journals deliveries; the cron tick and manual
+  // drain remain the restart-safe backstop. kickDispatch never throws, so
+  // the command that triggered the fan-out cannot fail from the kick.
+  setDispatchKick(fn) {
+    this.dispatchKick = typeof fn === "function" ? fn : null;
+    return this;
+  }
+
+  kickDispatch() {
+    if (typeof this.dispatchKick !== "function") return false;
+    try { this.dispatchKick(); return true; }
+    catch { return false; }
+  }
+
+  // Drop delivered and dead-letter rows that are both outside the newest
+  // WEBHOOK_DELIVERY_KEEP per subscription and older than the retention
+  // window. Pending and failed rows stay: they can still be attempted.
+  // One cron tick deletes at most WEBHOOK_DELIVERY_PRUNE_BATCH rows; the
+  // next tick continues. The cache drops any id this batch removed.
+  pruneWebhookDeliveries({ now = this.store.now() } = {}) {
+    if (!Number.isSafeInteger(now)) throw new Error("Invalid webhook delivery retention clock");
+    const cutoff = now - WEBHOOK_DELIVERY_RETENTION_MS;
+    return this.mutate(() => {
+      const doomed = this.db.prepare(
+        `SELECT delivery_id FROM (
+           SELECT delivery_id, state, created_at,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY subscription_id
+                    ORDER BY created_at DESC, rowid DESC
+                  ) AS rn
+           FROM agent_webhook_deliveries
+         )
+         WHERE state IN ('delivered', 'dead_letter')
+           AND rn > ?
+           AND created_at < ?
+         ORDER BY created_at ASC, delivery_id ASC
+         LIMIT ?`
+      ).all(WEBHOOK_DELIVERY_KEEP, cutoff, WEBHOOK_DELIVERY_PRUNE_BATCH);
+      const remove = this.db.prepare(
+        "DELETE FROM agent_webhook_deliveries WHERE delivery_id=? AND state IN ('delivered','dead_letter')");
+      const gone = new Set();
+      let deleted = 0;
+      for (const { delivery_id } of doomed) {
+        deleted += remove.run(delivery_id).changes;
+        gone.add(delivery_id);
+      }
+      if (gone.size) {
+        for (const sub of this.subs.values()) {
+          if (!Array.isArray(sub.deliveries) || sub.deliveries.length === 0) continue;
+          const next = sub.deliveries.filter(delivery => !gone.has(delivery.deliveryId));
+          if (next.length !== sub.deliveries.length) sub.deliveries = next;
+        }
+      }
+      return Object.freeze({
+        deleted,
+        moreMayRemain: doomed.length === WEBHOOK_DELIVERY_PRUNE_BATCH,
+        batchLimit: WEBHOOK_DELIVERY_PRUNE_BATCH,
+      });
+    });
+  }
+
+  // Sweep due deliveries (pending/failed with next_attempt_at <= now).
+  // Called by the Cloudflare cron tick and by the agent-triggered process
+  // endpoint (agentId scopes it to one identity's deliveries). Each
+  // delivery mutates in its own transaction so one poison row cannot roll
+  // back the rest of the sweep. dnsResolvers ({ resolve4, resolve6 }) is
+  // injectable so tests never touch the network; omitted it defaults to the
+  // real resolver (dns.lookup on Node; skipped on Workers) and every target
+  // is re-validated before its POST (dispatch-time SSRF guard). An injected
+  // webhook lookup, when set, is the resolver for this drain. fetchImpl is an optional
+  // override (tests); omitted, postDelivery uses its DNS-pinned transport
+  // on Node (plain fetch on Workers) — the M-1 rebinding fix.
+  async drainWebhookDeliveries({ fetchImpl, now = this.store.now(), limit = 25, agentId = null, dnsResolvers } = {}) {
+    const resolvers = dnsResolvers ?? (this.webhookLookup ? { lookup: this.webhookLookup } : undefined);
+    // Only rows that can actually be attempted fill the batch. Deliveries of a
+    // disabled subscription or of an identity no longer linked to the event's
+    // room stay pending but are left out here; otherwise a large skipped
+    // backlog occupies every LIMIT-sized batch and live deliveries wait behind
+    // it (2026-09-24: every tick was processed 25 / skipped 25). Rows whose
+    // subscription was removed (s is NULL) are still selected so they
+    // dead-letter as before.
+    const due = this.db.prepare(
+      `SELECT d.* FROM agent_webhook_deliveries d
+       LEFT JOIN agent_webhook_subs s ON s.subscription_id = d.subscription_id
+       WHERE d.state IN ('pending','failed') AND d.next_attempt_at <= ?
+       ${agentId ? "AND d.agent_id = ?" : ""}
+       AND (s.subscription_id IS NULL OR (s.enabled = 1 AND (d.room_id IS NULL
+         OR EXISTS (SELECT 1 FROM identity_links l WHERE l.room_id = d.room_id AND l.identity_id = d.agent_id))))
+       ORDER BY d.next_attempt_at ASC LIMIT ?`)
+      .all(...(agentId ? [now, agentId, limit] : [now, limit]));
+    const summary = { processed: 0, delivered: 0, retried: 0, deadLettered: 0, skipped: 0 };
+    for (const row of due) {
+      summary.processed++;
+      summary[await this.attemptStoredDelivery(row, { fetchImpl, now, dnsResolvers: resolvers })]++;
+    }
+    return Object.freeze(summary);
+  }
+
+  // Manual redrive of a dead-lettered delivery: back to pending with a
+  // clean attempt counter. Identity-scoped; cross-identity reads 404.
+  redriveDeadLetter({ identityId, deliveryId }) {
+    return this.mutate(() => {
+      const row = this.db.prepare(
+        `SELECT d.* FROM agent_webhook_deliveries d
+         JOIN agent_webhook_subs s ON s.subscription_id = d.subscription_id
+         WHERE d.delivery_id = ? AND s.agent_id = ?`).get(deliveryId, identityId);
+      if (!row) throw new AgentPluginError(404, "unknown_delivery", `Unknown delivery "${deliveryId}"`);
+      if (row.state !== "dead_letter") {
+        throw new AgentPluginError(422, "not_dead_letter", `Delivery "${deliveryId}" is ${row.state}, not dead_letter`);
+      }
+      const now = this.store.now();
+      this.db.prepare(`UPDATE agent_webhook_deliveries
+        SET state='pending', attempts=0, last_error=NULL, next_attempt_at=?, updated_at=?
+        WHERE delivery_id=?`).run(now, now, deliveryId);
+      const sub = this.subs.get(row.subscription_id);
+      const cached = sub?.deliveries.find(d => d.deliveryId === deliveryId);
+      if (cached) { cached.state = "pending"; cached.attempts = 0; cached.error = null; }
+      this.persistJournal(row.subscription_id);
+      return this.deliveryView({ ...row, state: "pending", attempts: 0,
+        last_error: null, next_attempt_at: now, updated_at: now });
+    });
+  }
+
+  // All of one identity's deliveries across subscriptions, newest first.
+  deliveryLogFor({ identityId, state = null, limit = 100 }) {
+    const states = ["pending", "delivered", "failed", "dead_letter"];
+    if (state !== null && !states.includes(state)) {
+      throw new AgentPluginError(422, "invalid_state", `state must be one of ${states.join(", ")}`);
+    }
+    const boundedLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    return this.store.readTransaction(() => this.deliveryViews(
+      this.db.prepare(`SELECT * FROM agent_webhook_deliveries WHERE agent_id = ?
+        ${state ? "AND state = ?" : ""} ORDER BY created_at DESC LIMIT ?`)
+        .all(...(state ? [identityId, state, boundedLimit] : [identityId, boundedLimit]))));
+  }
+
+  deadLettersFor({ identityId, limit = 100 }) {
+    return this.deliveryLogFor({ identityId, state: "dead_letter", limit });
+  }
+
+  // The falsifiable-claim metric: share of terminal deliveries that
+  // reached delivered within 3 attempts. Null until the first terminal
+  // delivery — an honest zero-sample baseline, not an invented rate.
+  deliveryMetricsFor({ identityId }) {
+    return this.store.readTransaction(() => {
+      const rows = this.db.prepare(
+        `SELECT state, COUNT(*) AS n,
+           SUM(CASE WHEN state = 'delivered' AND attempts <= 3 THEN 1 ELSE 0 END) AS within3
+         FROM agent_webhook_deliveries WHERE agent_id = ? GROUP BY state`).all(identityId);
+      const byState = { pending: 0, delivered: 0, failed: 0, dead_letter: 0 };
+      let within3 = 0;
+      for (const row of rows) {
+        if (row.state in byState) byState[row.state] = row.n;
+        within3 += row.within3 ?? 0;
+      }
+      const terminal = byState.delivered + byState.dead_letter;
+      return Object.freeze({
+        claim: "signed webhook dispatch delivers \u226599% of events within 3 attempts",
+        totalTerminal: terminal,
+        delivered: byState.delivered,
+        deliveredWithin3Attempts: within3,
+        deliveryRateWithin3Attempts: terminal > 0 ? within3 / terminal : null,
+        deadLettered: byState.dead_letter,
+        pending: byState.pending,
+        failedAwaitingRetry: byState.failed,
+        maxAttempts: MAX_DELIVERY_ATTEMPTS,
+        byState: Object.freeze({ ...byState }),
+      });
+    });
+  }
+
+  // ---- Plug-in manifest (derived, unauthenticated) ----
+
+  pluginManifest(serviceOrigin) {
+    return buildPluginManifest({ serviceOrigin, roomId: null });
+  }
+}
